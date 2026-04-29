@@ -1,0 +1,53 @@
+# Git
+.git
+.gitignore
+
+# Python
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.Python
+.venv
+venv
+env
+*.egg-info
+
+# Node.js
+frontend/node_modules
+frontend/.next
+frontend/out
+frontend/dist
+frontend/coverage
+
+# IDE
+.vscode
+.idea
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs
+
+# Test artifacts
+.pytest_cache
+.coverage
+htmlcov
+
+# Misc
+*.md
+!README.md
+AGENTS.md
+docker-compose*.yml
+Dockerfile*
+
+# Local data
+*.db
+*.sqlite
+*.sqlite3
+data/
