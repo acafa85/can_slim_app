@@ -12,3 +12,5 @@ build/
 *.log
 .claude/
 .grok/
+.git_backup/
+*.git_backup

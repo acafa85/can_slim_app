@@ -3,6 +3,8 @@ import logging
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional
 from src.api_clients.tiingo_client import TiingoClient
+import yfinance as yf
+import pandas as pd
 
 logger = logging.getLogger(__name__)
 
@@ -12,93 +14,100 @@ class DividendAnalyzer:
 
     async def get_enhanced_calendar(self, tickers: List[str], start_date: str, end_date: Optional[str] = None) -> List[Dict[str, Any]]:
         """
-        Obtiene el calendario de dividendos y lo enriquece con métricas institucionales:
-        - Yield (TTM)
-        - Payout Ratio
-        - 3Y/5Y Dividend Growth
-        - Dividend Consistency (consecutive years)
+        Obtiene el calendario de dividendos usando yfinance (para evitar 403 de Tiingo en Corporate Actions)
+        y lo enriquece con métricas institucionales.
         """
-        # 1. Fetch raw dividends from corporate actions
-        raw_divs = await asyncio.to_thread(self.client.get_dividends_corporate_actions, tickers, start_date, end_date)
         
-        if not raw_divs:
-            return []
-
-        # 2. Group by ticker to perform batch enrichment
-        ticker_list = list(set([d["ticker"] for d in raw_divs]))
-        
-        # 3. Fetch metadata and daily metrics in parallel
-        enrichment_data = {}
-        
-        async def fetch_ticker_data(ticker):
+        # We will use yfinance to get the upcoming dividend data and history.
+        def fetch_ticker_data(ticker_symbol):
             try:
-                meta = await asyncio.to_thread(self.client.get_metadata, ticker)
-                daily = await asyncio.to_thread(self.client.get_fundamentals_daily_latest, ticker)
+                t = yf.Ticker(ticker_symbol)
+                info = t.info
+                hist = t.dividends
                 
-                # Fetch 5Y dividend history to calculate growth
-                history_start = (datetime.now() - timedelta(days=365 * 6)).strftime("%Y-%m-%d")
-                history = await asyncio.to_thread(self.client.get_dividends_corporate_actions, [ticker], history_start)
+                # Format history for _calculate_growth
+                history_list = []
+                if not hist.empty:
+                    # Filter last 6 years
+                    cutoff = datetime.now() - timedelta(days=365*6)
+                    # Convert index to timezone-naive if it's timezone-aware to avoid errors
+                    hist.index = pd.to_datetime(hist.index).tz_localize(None)
+                    hist = hist[hist.index >= cutoff]
+                    for date, amount in hist.items():
+                        history_list.append({
+                            "exDate": date.strftime("%Y-%m-%d"),
+                            "amount": float(amount)
+                        })
                 
-                growth_metrics = self._calculate_growth(history)
+                growth_metrics = self._calculate_growth(history_list)
                 
-                return ticker, {
-                    "name": meta.get("name", ticker),
-                    "sector": meta.get("sector", "N/A"),
-                    "industry": meta.get("industry", "N/A"),
-                    "marketCap": daily.get("marketCap"),
-                    "peRatio": daily.get("peRatio"),
-                    "dividendYield": daily.get("dividendYield"),
-                    "payoutRatio": daily.get("payoutRatio"), # If available in daily metrics
+                ex_timestamp = info.get("exDividendDate")
+                ex_date = datetime.fromtimestamp(ex_timestamp).strftime('%Y-%m-%d') if ex_timestamp else None
+                
+                payment_timestamp = info.get("dividendPayDate")
+                payment_date = datetime.fromtimestamp(payment_timestamp).strftime('%Y-%m-%d') if payment_timestamp else "TBA"
+                
+                # Fetch basic daily fundamentals from Tiingo or use yfinance directly
+                # We'll use yfinance since we have info
+                payout_ratio = info.get("payoutRatio")
+                safety_base = growth_metrics.get("safety_score", 0)
+                if payout_ratio is not None:
+                    if payout_ratio < 0.6:
+                        safety_base += 30
+                    elif payout_ratio < 0.8:
+                        safety_base += 15
+                    elif payout_ratio > 0.95:
+                        safety_base -= 25
+                        
+                div_yield = info.get("dividendYield")
+                if div_yield is None:
+                    div_yield = info.get("trailingAnnualDividendYield", 0)
+                
+                # yfinance usually returns percentage directly (e.g. 2.35 for 2.35%), convert to ratio
+                if div_yield > 0:
+                    div_yield = div_yield / 100 if div_yield > 0.1 else div_yield
+                
+                div_rate = info.get("dividendRate") or info.get("trailingAnnualDividendRate", 0)
+                # Estimate quarterly amount if div_rate is annual
+                amount = div_rate / 4 if div_rate else 0
+                
+                return {
+                    "ticker": ticker_symbol.upper(),
+                    "name": info.get("shortName", ticker_symbol),
+                    "sector": info.get("sector", "N/A"),
+                    "industry": info.get("industry", "N/A"),
+                    "marketCap": info.get("marketCap"),
+                    "peRatio": info.get("trailingPE"),
+                    "dividendYield": div_yield,
+                    "amount": amount,
+                    "exDate": ex_date,
+                    "paymentDate": payment_date,
+                    "payoutRatio": payout_ratio,
                     "growth_3y": growth_metrics.get("growth_3y"),
                     "growth_5y": growth_metrics.get("growth_5y"),
                     "consistency_years": growth_metrics.get("consistency_years"),
-                    "logo": f"https://static.tiingo.com/img/logos/{ticker.lower()}.png" # Fallback or dedicated logo service
+                    "annual_history": growth_metrics.get("annual_history", []),
+                    "safety_score": min(max(safety_base, 0), 100),
+                    "quality_tier": growth_metrics.get("quality_tier", "N/A"),
+                    "image": f"https://static.tiingo.com/img/logos/{ticker_symbol.lower()}.png"
                 }
             except Exception as e:
-                logger.error(f"Error enriching {ticker}: {e}")
-                return ticker, None
+                logger.error(f"Error fetching yfinance data for {ticker_symbol}: {e}")
+                return None
 
-        tasks = [fetch_ticker_data(t) for t in ticker_list]
-        enrichment_results = await asyncio.gather(*tasks)
-        enrichment_data = {t: data for t, data in enrichment_results if data}
-
-        # 4. Final assembly
+        # Fetch in threads since yfinance is blocking
+        loop = asyncio.get_event_loop()
+        tasks = [loop.run_in_executor(None, fetch_ticker_data, t) for t in tickers]
+        results = await asyncio.gather(*tasks)
+        
         final_results = []
-        for div in raw_divs:
-            ticker = div["ticker"]
-            extra = enrichment_data.get(ticker, {})
-            
-            # Apply payout ratio penalty to safety score
-            payout = extra.get("payoutRatio")
-            base_score = extra.get("safety_score", 0)
-            if payout is not None:
-                if payout < 0.6:
-                    base_score += 30
-                elif payout < 0.8:
-                    base_score += 15
-                elif payout > 0.95:
-                    base_score -= 25
-            
-            # Enrich dividend entry
-            div.update({
-                "name": extra.get("name", ticker),
-                "sector": extra.get("sector"),
-                "industry": extra.get("industry"),
-                "marketCap": extra.get("marketCap"),
-                "peRatio": extra.get("peRatio"),
-                "dividendYield": extra.get("dividendYield") or div.get("yield"),
-                "payoutRatio": payout,
-                "growth_3y": extra.get("growth_3y"),
-                "growth_5y": extra.get("growth_5y"),
-                "consistency_years": extra.get("consistency_years"),
-                "annual_history": extra.get("annual_history", []),
-                "safety_score": min(max(base_score, 0), 100),
-
-                "quality_tier": extra.get("quality_tier", "N/A"),
-                "image": extra.get("logo")
-            })
-            final_results.append(div)
-
+        for r in results:
+            if r and r.get("exDate"):
+                final_results.append(r)
+                
+        # Optional: filter by start_date and end_date if we want to restrict
+        # to strictly "upcoming in this window", but since yfinance only gives the *next*
+        # ex-date, we might just return them all and sort by exDate.
         return final_results
 
 
@@ -156,7 +165,6 @@ class DividendAnalyzer:
         metrics["annual_history"] = history_list
 
         # Safety Score (0-100)
-
         # Based on Consistency (50%), Growth (20%), and Payout Ratio (30% - will be applied in main loop)
         score = min(consistency * 4, 50) # Max 50 points for 12.5+ years of consistency
         if metrics.get("growth_5y", 0) > 0:
@@ -175,4 +183,3 @@ class DividendAnalyzer:
             metrics["quality_tier"] = "Speculative"
 
         return metrics
-

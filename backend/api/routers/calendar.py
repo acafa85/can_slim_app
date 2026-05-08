@@ -13,6 +13,7 @@ import os
 import time
 from datetime import datetime, timedelta
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query
 
 from backend.api.services.earnings_estimator import (
@@ -68,70 +69,11 @@ def _get_popular_tickers() -> set[str]:
 # NASDAQ earnings data via finance-calendars
 # ---------------------------------------------------------------------------
 
-def _fetch_nasdaq_earnings_for_date(dt: datetime) -> list[dict]:
-    """Fetch real earnings data from NASDAQ for a specific date.
-
-    Returns list of dicts with: symbol, name, time, marketCap, epsForecast.
-    Tries finance-calendars first, then falls back to direct NASDAQ API call.
-    """
-    # --- Attempt 1: finance-calendars package ---
-    try:
-        from finance_calendars import finance_calendars as fc
-        df = fc.get_earnings_by_date(dt)
-        if df is not None and not df.empty:
-            return _parse_earnings_dataframe(df)
-    except Exception as exc:
-        logger.warning("finance-calendars failed for %s: %s", dt.date(), exc)
-
-    # --- Attempt 2: Direct NASDAQ API call (fallback) ---
-    try:
-        return _fetch_nasdaq_direct(dt)
-    except Exception as exc:
-        logger.error("NASDAQ direct API also failed for %s: %s", dt.date(), exc)
-        return []
-
-
-def _parse_earnings_dataframe(df) -> list[dict]:
-    """Parse a finance-calendars DataFrame into our standard format."""
-    results = []
-    for symbol, row in df.iterrows():
-        time_str = str(row.get("time", ""))
-        if "pre" in time_str.lower() or "before" in time_str.lower():
-            hour = "BMO"
-        elif "after" in time_str.lower():
-            hour = "AMC"
-        else:
-            hour = "TBD"
-
-        mcap_str = str(row.get("marketCap", "0"))
-        mcap = 0.0
-        try:
-            mcap = float(mcap_str.replace("$", "").replace(",", ""))
-        except (ValueError, TypeError):
-            pass
-
-        eps = 0.0
-        try:
-            eps = float(row.get("epsForecast", 0) or 0)
-        except (ValueError, TypeError):
-            pass
-
-        results.append({
-            "symbol": str(symbol).upper(),
-            "name": str(row.get("name", symbol)),
-            "hour": hour,
-            "marketCap": mcap,
-            "eps": eps,
-        })
-    return results
-
-
-def _fetch_nasdaq_direct(dt: datetime) -> list[dict]:
-    """Fallback: hit the NASDAQ earnings API directly via httpx (sync).
+async def _fetch_nasdaq_async(dt: datetime, client: httpx.AsyncClient) -> list[dict]:
+    """Hit the NASDAQ earnings API directly via httpx asynchronously.
 
     NASDAQ exposes a public JSON endpoint for earnings calendar data.
     """
-    import httpx
 
     date_str = dt.strftime("%Y-%m-%d")
     url = "https://api.nasdaq.com/api/calendar/earnings"
@@ -141,8 +83,12 @@ def _fetch_nasdaq_direct(dt: datetime) -> list[dict]:
         "Accept": "application/json",
     }
 
-    resp = httpx.get(url, params=params, headers=headers, timeout=20, follow_redirects=True)
-    resp.raise_for_status()
+    resp = await client.get(url, params=params, headers=headers)
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        logger.error("NASDAQ direct API failed for %s: %s", dt.date(), exc)
+        return []
     body = resp.json()
 
     rows = (body.get("data") or {}).get("rows") or []
@@ -155,20 +101,26 @@ def _fetch_nasdaq_direct(dt: datetime) -> list[dict]:
         if not symbol:
             continue
 
-        time_str = str(row.get("time") or "")
-        if "before" in time_str.lower() or "bmo" in time_str.lower():
+        time_raw = row.get("time") or ""
+        time_str = str(time_raw).lower()
+        # High-fidelity categorization based on common NASDAQ API strings
+        if "pre" in time_str or "before" in time_str or "bmo" in time_str:
             hour = "BMO"
-        elif "after" in time_str.lower() or "amc" in time_str.lower():
+        elif "after" in time_str or "amc" in time_str or "post" in time_str or "hours" in time_str:
             hour = "AMC"
         else:
             hour = "TBD"
-
+        
         mcap = 0.0
         mcap_raw = row.get("marketCap") or "0"
         try:
             mcap = float(str(mcap_raw).replace("$", "").replace(",", ""))
         except (ValueError, TypeError):
             pass
+
+        # Log for debugging categorization
+        if mcap > 10_000_000_000:
+            logger.info("MARKET_CAL: %s -> raw_time='%s' -> final_hour='%s'", symbol, time_raw, hour)
 
         eps = 0.0
         try:
@@ -197,22 +149,35 @@ _EARNINGS_CACHE_TIMES: dict[str, float] = {}
 _EARNINGS_TTL: float = 1800  # 30 minutes
 
 
-def _fetch_earnings_range_sync(start_str: str, end_str: str) -> list[dict]:
-    """Fetch earnings for a date range from NASDAQ (sync, runs in executor)."""
+async def _fetch_earnings_range_async(start_str: str, end_str: str) -> list[dict]:
+    """Fetch earnings for a date range from NASDAQ (async, concurrent)."""
     start = datetime.strptime(start_str, "%Y-%m-%d")
     end = datetime.strptime(end_str, "%Y-%m-%d")
 
-    all_earnings: list[dict] = []
+    # Build list of days
+    days_to_fetch = []
     current = start
     while current <= end:
-        # Skip weekends
-        if current.weekday() < 5:
-            day_earnings = _fetch_nasdaq_earnings_for_date(current)
-            date_str = current.strftime("%Y-%m-%d")
+        if current.weekday() < 5:  # Skip weekends
+            days_to_fetch.append(current)
+        current += timedelta(days=1)
+
+    all_earnings: list[dict] = []
+    
+    limits = httpx.Limits(max_connections=10)
+    async with httpx.AsyncClient(timeout=20, limits=limits, follow_redirects=True) as client:
+        tasks = [_fetch_nasdaq_async(d, client) for d in days_to_fetch]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        
+        for dt, day_earnings in zip(days_to_fetch, results):
+            if isinstance(day_earnings, Exception):
+                logger.error("Error fetching earnings for %s: %s", dt.date(), day_earnings)
+                continue
+            
+            date_str = dt.strftime("%Y-%m-%d")
             for e in day_earnings:
                 e["estimated_date"] = date_str
             all_earnings.extend(day_earnings)
-        current += timedelta(days=1)
 
     return all_earnings
 
@@ -287,11 +252,7 @@ async def get_earnings_calendar(
     if cache_key in _EARNINGS_CACHE and (now - cached_time) < _EARNINGS_TTL:
         raw_earnings = _EARNINGS_CACHE[cache_key]
     else:
-        # Fetch from NASDAQ in executor (non-blocking)
-        loop = asyncio.get_running_loop()
-        raw_earnings = await loop.run_in_executor(
-            None, _fetch_earnings_range_sync, start, end
-        )
+        raw_earnings = await _fetch_earnings_range_async(start, end)
         _EARNINGS_CACHE[cache_key] = raw_earnings
         _EARNINGS_CACHE_TIMES[cache_key] = time.time()
         logger.info("Fetched %d earnings from NASDAQ for %s to %s", len(raw_earnings), start, end)

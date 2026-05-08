@@ -95,22 +95,32 @@ async def get_screener(response: Response):
         client = _get_tiingo()
         bulk = await run_tiingo_sync(client.get_bulk_quotes, _SCREENER_TICKERS)
         client.close()
+        
+        # Intentar obtener métricas del cache_warmer si están disponibles
+        cached_screener = get_cached("screener")
+        fundamentals_map = {}
+        if cached_screener and isinstance(cached_screener, dict) and "data" in cached_screener:
+            for item in cached_screener.get("data", []):
+                fundamentals_map[item["ticker"]] = item
+
         results = []
         for t in _SCREENER_TICKERS:
             data = bulk.get(t)
             if not data:
                 continue
+            
+            fund = fundamentals_map.get(t, {})
             results.append(_sanitize_screener_item({
                 "ticker": t,
-                "name": data.get("name", t),
-                "sector": data.get("sector", "N/A"),
+                "name": fund.get("name") or data.get("name", t),
+                "sector": fund.get("sector") or data.get("sector", "N/A"),
                 "price": round(data.get("price", 0), 2),
                 "change_percent": round(data.get("change_percent", 0), 2),
-                "market_cap": None,
-                "pe_ratio": None,
-                "dividend_yield": None,
+                "market_cap": fund.get("market_cap"),
+                "pe_ratio": fund.get("pe_ratio"),
+                "dividend_yield": fund.get("dividend_yield"),
                 "volume": data.get("volume"),
-                "image": None,
+                "image": fund.get("image") or None,
                 "source": "tiingo_fallback",
             }))
         return {"data": results, "count": len(results), "source": "tiingo_fallback"}
